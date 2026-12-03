@@ -78,7 +78,7 @@ export async function hashIp(ip, env) {
       if (!warnedNoKey) { console.warn('[Worker:ratelimit] IP_HASH_KEY is not set — rate-limit keys use unkeyed SHA-256'); warnedNoKey = true; }
       digest = await crypto.subtle.digest('SHA-256', data);
     }
-    return Array.from(new Uint8Array(digest).slice(0, 8))
+    return Array.from(new Uint8Array(digest).slice(0, 16))
       .map((b) => b.toString(16).padStart(2, '0'))
       .join('');
   } catch (e) {

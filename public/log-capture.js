@@ -32,6 +32,8 @@
     { regex: /-?\d{1,3}\.\d{2,}\s*,\s*-?\d{1,3}\.\d{2,}/g, replacement: '[coord redacted]' },
     // Standalone high-precision decimals (4+ places — likely coordinates)
     { regex: /-?\d{1,3}\.\d{4,}/g, replacement: '[coord redacted]' },
+    // JWTs (header.payload.sig)
+    { regex: /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g, replacement: '[token redacted]' },
     // Bearer/auth tokens
     { regex: /(Bearer\s+|token[=:]\s*)[\w\-._~+/]+=*/gi, replacement: '$1[token redacted]' },
     // Generic long hex/base64 strings (API keys, tokens)

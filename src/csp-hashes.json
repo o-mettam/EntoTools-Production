@@ -1,15 +1,15 @@
 {
-  "generated": "2026-11-21T03:15:29.776Z",
+  "generated": "2026-12-03T17:46:22.129Z",
   "tailwindHash": "427e2af05424",
   "routes": {
     "/404.html": [],
     "/500.html": [],
     "/503.html": [],
     "/collection-database": [
-      "sha256-BCI36Uxldt1iwzB5oR/wh4lPpDIr9WE7O1YVhkx2Wcs="
+      "sha256-lVl3nEZ/vbraQiyF0M/kHoZBbDybqrh9YXm5XfDYH0w="
     ],
     "/degree-day-calculator": [
-      "sha256-83TIEvNWyX0TmwuxwLbGCAfRUl8WKUppb3j7+ovBwfo="
+      "sha256-ZuovRgTsRds8YLGCmPYZ1QIXmwRKM+/ttR90Oennscg="
     ],
     "/documentation": [
       "sha256-N1OAaQla7FejqwBXEWf5mcEMvEkGjhQ4O8mzw9UblI0="
@@ -24,7 +24,7 @@
       "sha256-N1OAaQla7FejqwBXEWf5mcEMvEkGjhQ4O8mzw9UblI0="
     ],
     "/sample-collection": [
-      "sha256-qFQmKYvbLKesGKWYeMUJlAEp5sv26ri96xwjhmjPUF8="
+      "sha256-7mWmn8QxPeVQoOut5yFVo3EEboaDRxWUBFGEdYzq10g="
     ],
     "/status": [
       "sha256-2GTXDTyeSeqQc89AnNIG0jBJQC/99zPphelOsacOSaA="
@@ -70,6 +70,6 @@
     ]
   },
   "admin": [
-    "sha256-IfTAjklBZh0Do6YWMV1Vla/pv6UBF6/5RJwgiBk+4AA="
+    "sha256-/gM/1DIacdBoWkan9wSoRk0RUIeO7vR63mOZAdQsp7U="
   ]
 }

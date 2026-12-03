@@ -19,6 +19,8 @@
  * the application layer.
  */
 
+import { fetchWithTimeout } from './crypto.js';
+
 // JWKS rarely rotates; a short in-memory cache avoids fetching it on every
 // admin request without needing a KV round-trip. Isolate-local, so this is
 // just an optimization — correctness never depends on the cache hitting.
@@ -26,9 +28,20 @@ let jwksCache = null;
 let jwksCachedAt = 0;
 const JWKS_CACHE_TTL_MS = 5 * 60 * 1000;
 
+// Algorithm-agile asymmetric JWT verification table. Never allows 'none' or
+// symmetric HS* algorithms (prevents alg-confusion attacks), and binds each
+// JWT header.alg to its expected JWK key type / curve.
+const ALLOWED_JWT_ALGS = {
+  RS256: { kty: 'RSA', importAlg: { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' }, verifyAlg: 'RSASSA-PKCS1-v1_5' },
+  PS256: { kty: 'RSA', importAlg: { name: 'RSA-PSS', hash: 'SHA-256' }, verifyAlg: { name: 'RSA-PSS', saltLength: 32 } },
+  ES256: { kty: 'EC', crv: 'P-256', importAlg: { name: 'ECDSA', namedCurve: 'P-256' }, verifyAlg: { name: 'ECDSA', hash: 'SHA-256' } },
+  ES384: { kty: 'EC', crv: 'P-384', importAlg: { name: 'ECDSA', namedCurve: 'P-384' }, verifyAlg: { name: 'ECDSA', hash: 'SHA-384' } },
+  EdDSA: { kty: 'OKP', crv: 'Ed25519', importAlg: { name: 'Ed25519' }, verifyAlg: 'Ed25519' },
+};
+
 async function getJwks(env, force) {
   if (!force && jwksCache && Date.now() - jwksCachedAt < JWKS_CACHE_TTL_MS) return jwksCache;
-  const resp = await fetch(`https://${env.CF_ACCESS_TEAM_DOMAIN}/cdn-cgi/access/certs`);
+  const resp = await fetchWithTimeout(`https://${env.CF_ACCESS_TEAM_DOMAIN}/cdn-cgi/access/certs`, {}, 8000);
   if (!resp.ok) throw new Error('Failed to fetch Access JWKS: ' + resp.status);
   const jwks = await resp.json();
   jwksCache = jwks;
@@ -65,7 +78,8 @@ export async function verifyAccessRequest(request, env) {
 
     const header = base64UrlToJson(headerB64);
     const payload = base64UrlToJson(payloadB64);
-    if (header.alg !== 'RS256') return null;
+    const algSpec = header && typeof header.alg === 'string' ? ALLOWED_JWT_ALGS[header.alg] : null;
+    if (!algSpec) return null;
 
     const now = Math.floor(Date.now() / 1000);
     if (typeof payload.exp !== 'number' || payload.exp < now) return null;
@@ -84,13 +98,17 @@ export async function verifyAccessRequest(request, env) {
       jwk = (jwks.keys || []).find((k) => k.kid === header.kid);
     }
     if (!jwk) return null;
+    if (jwk.kty !== algSpec.kty) return null;
+    if (algSpec.crv && jwk.crv !== algSpec.crv) return null;
+    if (jwk.alg && jwk.alg !== header.alg) return null;
+    if (jwk.use && jwk.use !== 'sig') return null;
 
     const publicKey = await crypto.subtle.importKey(
-      'jwk', jwk, { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' }, false, ['verify'],
+      'jwk', jwk, algSpec.importAlg, false, ['verify'],
     );
     const signedData = new TextEncoder().encode(`${headerB64}.${payloadB64}`);
     const signature = base64UrlToBytes(sigB64);
-    const valid = await crypto.subtle.verify('RSASSA-PKCS1-v1_5', publicKey, signature, signedData);
+    const valid = await crypto.subtle.verify(algSpec.verifyAlg, publicKey, signature, signedData);
     if (!valid) return null;
 
     return payload;

@@ -255,9 +255,14 @@
     <script>
         // ── Fetch helper ─────────────────────────────────────────────
         // Cloudflare Access's own session cookie rides along automatically on
-        // same-origin fetches — nothing extra to attach here.
+        // same-origin fetches — X-Admin-Request marks explicit app writes.
         async function api(path, options) {
-            const resp = await fetch(path, options);
+            const opts = Object.assign({}, options);
+            const method = (opts.method || 'GET').toUpperCase();
+            if (method !== 'GET' && method !== 'HEAD') {
+                opts.headers = Object.assign({}, opts.headers, { 'X-Admin-Request': '1' });
+            }
+            const resp = await fetch(path, opts);
             const data = await resp.json().catch(() => ({}));
             if (!resp.ok || data.error) throw new Error(data.error || ('HTTP ' + resp.status));
             return data;
@@ -695,6 +700,7 @@
                 ].join('');
                 document.getElementById('status-config').innerHTML = [
                     kvRow('Cloudflare Access (admin gate)', c.accessConfigured ? (c.accessTeamDomain || 'configured') : 'NOT configured — portal would 404', c.accessConfigured),
+                    kvRow('ADMIN_EMAILS (code allowlist)', c.adminEmailsConfigured ? 'configured' : 'not set — Access policy alone controls admin emails', c.adminEmailsConfigured),
                     kvRow('GITHUB_TOKEN (feedback → issues)', c.githubTokenConfigured ? 'configured' : 'missing — feedback will fail', c.githubTokenConfigured),
                     kvRow('IP_HASH_KEY (rate-limit keys)', c.ipHashKeyConfigured ? 'configured' : 'missing — keys use unkeyed SHA-256', c.ipHashKeyConfigured),
                     kvRow('D1 binding (DB)', c.d1Bound ? 'bound' : 'missing', c.d1Bound),

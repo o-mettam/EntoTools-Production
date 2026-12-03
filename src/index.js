@@ -33,6 +33,7 @@ import {
 import { handleMyFlags, hasFlag } from './routes/flags.js';
 import { handleAdminRoute } from './routes/admin.js';
 import { cspForPage } from './lib/csp.js';
+import { readJsonBody, fetchWithTimeout } from './lib/crypto.js';
 import { rateLimited, maskIp, LIMITS } from './lib/ratelimit.js';
 import { STATUS_SERVICES, checkService } from './lib/status.js';
 
@@ -86,6 +87,17 @@ function allowedOriginsFor(requestUrl) {
     return new Set([...ALLOWED_ORIGINS, DEV_ORIGIN]);
   }
   return ALLOWED_ORIGINS;
+}
+
+// Account and /api/normals routes only accept the canonical account origin
+// (www/com redirect to entotools.org, and WebAuthn rpID is entotools.org).
+const ACCOUNT_ORIGINS = new Set(['https://entotools.org']);
+function allowedAccountOriginsFor(requestUrl) {
+  const host = requestUrl.hostname;
+  if (host === 'localhost' || host === '127.0.0.1' || host === '[::1]') {
+    return new Set([...ACCOUNT_ORIGINS, DEV_ORIGIN]);
+  }
+  return ACCOUNT_ORIGINS;
 }
 // Per-IP limits are defined once in src/lib/ratelimit.js (LIMITS) so the
 // admin Status tab can display exactly what is enforced.
@@ -184,9 +196,9 @@ async function nominatimGet(params, env) {
     url.searchParams.set(k, v);
   }
 
-  const resp = await fetch(url.toString(), {
+  const resp = await fetchWithTimeout(url.toString(), {
     headers: { 'User-Agent': USER_AGENT },
-  });
+  }, 10_000);
 
   if (!resp.ok) {
     console.error('[Worker:nominatimGet] Nominatim error:', resp.status);
@@ -245,9 +257,9 @@ async function reverseGeocode(lat, lon, env) {
   url.searchParams.set('format', 'json');
   url.searchParams.set('addressdetails', '1');
 
-  const resp = await fetch(url.toString(), {
+  const resp = await fetchWithTimeout(url.toString(), {
     headers: { 'User-Agent': USER_AGENT },
-  });
+  }, 10_000);
   if (!resp.ok) {
     console.error('[Worker:reverseGeocode] Nominatim reverse error:', resp.status);
     return { country_code: null };
@@ -272,7 +284,7 @@ async function nceiFetch(url) {
   for (let attempt = 0; attempt < NCEI_MAX_RETRIES; attempt++) {
     try {
       if (attempt > 0) console.log('[Worker:nceiFetch] retry attempt', attempt + 1, '/', NCEI_MAX_RETRIES);
-      const resp = await fetch(url.toString(), { headers: { 'User-Agent': USER_AGENT } });
+      const resp = await fetchWithTimeout(url.toString(), { headers: { 'User-Agent': USER_AGENT } }, 15_000);
       if (RETRYABLE_STATUS_CODES.has(resp.status)) {
         if (attempt < NCEI_MAX_RETRIES - 1) {
           console.warn('[Worker:nceiFetch] NCEI returned', resp.status, '— backing off', 2 ** attempt, 's');
@@ -491,7 +503,7 @@ async function fetchWithRetry(url, options = {}, { maxRetries = 3, label = 'fetc
   for (let attempt = 0; attempt < maxRetries; attempt++) {
     try {
       if (attempt > 0) console.log(`[Worker:${label}] retry attempt ${attempt + 1}/${maxRetries}`);
-      const resp = await fetch(url.toString(), options);
+      const resp = await fetchWithTimeout(url.toString(), options, 15_000);
       if (RETRYABLE_STATUS_CODES.has(resp.status)) {
         const delay = 2 ** attempt * 1000;
         console.warn(`[Worker:${label}] received ${resp.status} — backing off ${delay}ms (attempt ${attempt + 1}/${maxRetries})`);
@@ -632,12 +644,9 @@ async function getForecastOpenMeteo(lat, lon) {
 // ── API handler ───────────────────────────────────────────────────
 
 async function handleSearch(request, env) {
-  let body;
-  try {
-    body = await request.json();
-  } catch (e) {
-    return jsonResponse({ error: 'Invalid request body — expected JSON.' }, 400);
-  }
+  const parsed = await readJsonBody(request, 32_768);
+  if (!parsed.ok) return jsonResponse({ error: parsed.error }, parsed.status);
+  const body = parsed.data;
   const mode = body.mode;
   // Log only the request shape, not its contents — the body carries the
   // user's searched location (city/state or coordinates).
@@ -1024,8 +1033,9 @@ async function cachedJson(env, key, ttl, produce) {
 }
 
 async function handleNormals(request, env) {
-  let body;
-  try { body = await request.json(); } catch (e) { return privateJson({ error: 'Invalid request body.' }, 400); }
+  const parsed = await readJsonBody(request, 8_192);
+  if (!parsed.ok) return privateJson({ error: parsed.error }, parsed.status);
+  const body = parsed.data;
 
   // The client sends back what /api/search resolved, so no geocoding here.
   // Coordinates are rounded to 0.01° (~1 km) — far finer than the reanalysis
@@ -1151,6 +1161,8 @@ const PII_PATTERNS = [
   [/-?\d{1,3}\.\d{2,}\s*,\s*-?\d{1,3}\.\d{2,}/g, '[coord redacted]'],
   // Standalone high-precision decimals (4+ places — likely coordinates)
   [/-?\d{1,3}\.\d{4,}/g, '[coord redacted]'],
+  // JWTs (header.payload.sig)
+  [/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g, '[token redacted]'],
   // Bearer/auth tokens
   [/(Bearer\s+|token[=:]\s*)[\w\-._~+/]+=*/gi, '$1[token redacted]'],
   // Generic long hex/base64 strings (API keys, tokens)
@@ -1196,21 +1208,17 @@ async function handleFeedback(request, env) {
     return reply({ error: 'Too many feedback submissions. Please try again later.' }, 429);
   }
 
-  let body;
-  try {
-    body = await request.json();
-  } catch (e) {
-    return reply({ error: 'Invalid request body — expected JSON.' }, 400);
-  }
-  const { type, title, description, email, page, app_version, console_logs } = body;
+  const parsed = await readJsonBody(request, 65_536);
+  if (!parsed.ok) return reply({ error: parsed.error }, parsed.status);
+  const { type, title, description, email, page, app_version, console_logs } = parsed.data;
 
-  if (!title || !title.trim()) {
+  if (typeof title !== 'string' || !title.trim()) {
     return reply({ error: 'A title is required.' }, 400);
   }
-  if (!description || !description.trim()) {
+  if (typeof description !== 'string' || !description.trim()) {
     return reply({ error: 'A description is required.' }, 400);
   }
-  const trimmedEmail = email && email.trim();
+  const trimmedEmail = typeof email === 'string' ? email.trim() : '';
   // Length check first: the pattern backtracks quadratically on long
   // dot-heavy input, and 254 is the longest valid address anyway.
   if (trimmedEmail && (trimmedEmail.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmedEmail))) {
@@ -1223,7 +1231,7 @@ async function handleFeedback(request, env) {
     return reply({ error: 'Feedback submission is not configured on this server.' }, 500);
   }
 
-  const feedbackType = type || 'other';
+  const feedbackType = typeof type === 'string' ? type : 'other';
   const label = FEEDBACK_TYPE_LABELS[feedbackType] || 'feedback';
 
   // Build issue body. All user-supplied fields are PII-redacted AND
@@ -1233,14 +1241,16 @@ async function handleFeedback(request, env) {
   let issueBody = sanitizeIssueText(redactPii(description.trim()));
   issueBody += '\n\n---\n';
   issueBody += `**Type:** ${sanitizeIssueText(feedbackType, 40)}\n`;
-  if (page) issueBody += `**Page:** ${sanitizeIssueText(redactPii(page), 200)}\n`;
-  if (app_version) issueBody += `**App version:** ${sanitizeIssueText(String(app_version), 40)}\n`;
+  if (typeof page === 'string' && page.startsWith('/')) {
+    issueBody += `**Page:** ${sanitizeIssueText(redactPii(page), 200)}\n`;
+  }
+  if (app_version != null) issueBody += `**App version:** ${sanitizeIssueText(String(app_version), 40)}\n`;
   // Contact email is deliberately NOT PII-redacted — the reporter opted in to
   // sharing it so they can be followed up with. It is still Markdown/HTML-sanitized.
   if (trimmedEmail) issueBody += `**Contact email:** ${sanitizeIssueText(trimmedEmail, 200)}\n`;
   issueBody += `**Submitted:** ${new Date().toISOString()}\n`;
 
-  if (console_logs && console_logs.trim()) {
+  if (typeof console_logs === 'string' && console_logs.trim()) {
     // Re-run PII redaction server-side, then neutralize backtick fences so logs
     // can't break out of the code block.
     const safeLogs = redactPii(console_logs.trim().slice(0, 5000)).replace(/`/g, '\u2018');
@@ -1257,7 +1267,7 @@ async function handleFeedback(request, env) {
 
   console.log('[Worker:handleFeedback] creating GitHub issue:', issuePayload.title);
 
-  const ghResp = await fetch(
+  const ghResp = await fetchWithTimeout(
     `https://api.github.com/repos/${GITHUB_REPO_OWNER}/${GITHUB_REPO_NAME}/issues`,
     {
       method: 'POST',
@@ -1269,6 +1279,7 @@ async function handleFeedback(request, env) {
       },
       body: JSON.stringify(issuePayload),
     },
+    10_000,
   );
 
   if (!ghResp.ok) {
@@ -1304,25 +1315,48 @@ async function handleStatusCheck(url) {
 const CANONICAL_HOST = 'entotools.org';
 const REDIRECT_TO_CANONICAL = new Set(['www.entotools.org']);
 
-// Applied to every response (assessment 2026-11b, #4): stops a browser
-// MIME-sniffing a JSON/text body into something it would render or run.
-// Pages adds it to some static files but not to HTML or Worker-built JSON.
-function withBaseHeaders(response) {
-  if (response.headers.get('X-Content-Type-Options')) return response;
+// Applied to every response (assessment 2026-11b, #4): ensures Worker-built
+// JSON/redirects/errors carry the same baseline headers as static Pages assets,
+// plus COOP on HTML and CORP/no-store on private account/normals APIs.
+function withBaseHeaders(response, requestUrl) {
+  const pathname = requestUrl.pathname;
+  const isLocal = requestUrl.hostname === 'localhost' || requestUrl.hostname === '127.0.0.1' || requestUrl.hostname === '[::1]';
+  const isPrivateApi = pathname === '/api/normals' || pathname.startsWith('/api/account/');
+  const contentType = response.headers.get('Content-Type') || '';
+  const isHtml = contentType.includes('text/html');
+
+  const apply = (headers) => {
+    if (!headers.get('X-Content-Type-Options')) headers.set('X-Content-Type-Options', 'nosniff');
+    if (!headers.get('X-Frame-Options')) headers.set('X-Frame-Options', 'DENY');
+    if (!headers.get('Referrer-Policy')) headers.set('Referrer-Policy', 'strict-origin-when-cross-origin');
+    if (!headers.get('Permissions-Policy')) headers.set('Permissions-Policy', 'geolocation=(), camera=(), microphone=(), payment=(), usb=(), interest-cohort=()');
+    if (!isLocal && !headers.get('Strict-Transport-Security')) {
+      headers.set('Strict-Transport-Security', 'max-age=63072000; includeSubDomains');
+    }
+    if (isHtml && !headers.get('Cross-Origin-Opener-Policy')) {
+      headers.set('Cross-Origin-Opener-Policy', 'same-origin');
+    }
+    if (isPrivateApi) {
+      if (!headers.get('Cross-Origin-Resource-Policy')) headers.set('Cross-Origin-Resource-Policy', 'same-origin');
+      if (!headers.get('Cache-Control')) headers.set('Cache-Control', 'no-store');
+    }
+  };
+
   try {
-    response.headers.set('X-Content-Type-Options', 'nosniff');
+    apply(response.headers);
     return response;
   } catch (e) {
     // Headers from ASSETS.fetch() / Response.redirect() are immutable.
     const copy = new Response(response.body, response);
-    copy.headers.set('X-Content-Type-Options', 'nosniff');
+    apply(copy.headers);
     return copy;
   }
 }
 
 export default {
   async fetch(request, env) {
-    return withBaseHeaders(await route(request, env));
+    const requestUrl = new URL(request.url);
+    return withBaseHeaders(await route(request, env), requestUrl);
   },
 };
 
@@ -1376,8 +1410,10 @@ async function route(request, env) {
     // the upstream cost of a 30-year fetch is limited to who can see it.
     // Same-origin only — the body carries a searched location.
     if (url.pathname === '/api/normals' && request.method === 'POST') {
+      const site = request.headers.get('Sec-Fetch-Site');
+      if (site && site !== 'same-origin' && site !== 'none') return privateJson({ error: 'Forbidden' }, 403);
       const origin = request.headers.get('Origin');
-      if (!origin || !allowedOriginsFor(url).has(origin)) return privateJson({ error: 'Forbidden' }, 403);
+      if (!origin || !allowedAccountOriginsFor(url).has(origin)) return privateJson({ error: 'Forbidden' }, 403);
       if (!(await hasFlag(request, env, 'season-normals'))) return privateJson({ error: 'Not found' }, 404);
       const ip = request.headers.get('CF-Connecting-IP') || '';
       if (await normalsRateLimited(env, ip)) {
@@ -1445,7 +1481,12 @@ async function route(request, env) {
     const credentialDeleteMatch = url.pathname.match(/^\/api\/account\/credentials\/([^/]+)$/);
     if (ACCOUNT_ROUTES.has(url.pathname) || credentialDeleteMatch) {
       const isReadOnly = request.method === 'GET' || request.method === 'HEAD';
-      const allowedOrigins = allowedOriginsFor(url);
+      const site = request.headers.get('Sec-Fetch-Site');
+      if (site && site !== 'same-origin' && site !== 'none') {
+        console.warn('[Worker:account] rejected cross-site request:', site);
+        return privateJson({ error: 'Forbidden.' }, 403);
+      }
+      const allowedOrigins = allowedAccountOriginsFor(url);
       const origin = request.headers.get('Origin');
       if (!isReadOnly && !allowedOrigins.has(origin)) {
         console.warn('[Worker:account] rejected disallowed/missing origin:', origin);

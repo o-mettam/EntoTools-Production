@@ -7,6 +7,8 @@
  * `wrangler d1 create` and the resulting database_id pasted in; see README).
  */
 
+import { UUID_RE, hashToken } from './crypto.js';
+
 function nowIso() { return new Date().toISOString(); }
 
 // ── Users ───────────────────────────────────────────────────────
@@ -321,8 +323,9 @@ export async function getOwnCredentials(env, userId) {
 }
 
 export async function deleteOwnCredential(env, userId, credentialId) {
-  await env.DB.prepare('DELETE FROM credentials WHERE user_id = ? AND credential_id = ?')
+  const res = await env.DB.prepare('DELETE FROM credentials WHERE user_id = ? AND credential_id = ?')
     .bind(userId, credentialId).run();
+  return res && res.meta ? (res.meta.changes || 0) : 0;
 }
 
 export async function countUserCredentials(env, userId) {
@@ -366,27 +369,42 @@ export async function consumeChallenge(env, challenge) {
   return row ? row.context : null;
 }
 
-export async function createReregisterToken(env, token, userId, ttlSeconds) {
+export async function createReregisterToken(env, tokenHash, userId, ttlSeconds) {
   const now = Date.now();
   await env.DB.batch([
     env.DB.prepare('DELETE FROM reregister_tokens WHERE expires_at < ?').bind(new Date(now).toISOString()),
     env.DB.prepare('INSERT INTO reregister_tokens (token, user_id, expires_at) VALUES (?, ?, ?)')
-      .bind(token, userId, new Date(now + ttlSeconds * 1000).toISOString()),
+      .bind(tokenHash, userId, new Date(now + ttlSeconds * 1000).toISOString()),
   ]);
 }
 
 // Read-only check (register/options): the user id, or null.
+// Checks the SHA-256 hash first; falls back to raw lookup only for legacy UUID
+// tokens issued immediately before hashed-token storage rolled out.
 export async function peekReregisterToken(env, token) {
-  const row = await env.DB.prepare('SELECT user_id FROM reregister_tokens WHERE token = ? AND expires_at > ?')
-    .bind(token, nowIso()).first();
+  const now = nowIso();
+  const hashed = await hashToken(token);
+  let row = await env.DB.prepare('SELECT user_id FROM reregister_tokens WHERE token = ? AND expires_at > ?')
+    .bind(hashed, now).first();
+  if (!row && UUID_RE.test(token)) {
+    row = await env.DB.prepare('SELECT user_id FROM reregister_tokens WHERE token = ? AND expires_at > ?')
+      .bind(token, now).first();
+  }
   return row ? row.user_id : null;
 }
 
 // Spends the token (register/verify) — true exactly once, and only if it
 // still belongs to the same account.
 export async function consumeReregisterToken(env, token, userId) {
-  const row = await env.DB.prepare(
+  const now = nowIso();
+  const hashed = await hashToken(token);
+  let row = await env.DB.prepare(
     'DELETE FROM reregister_tokens WHERE token = ? AND user_id = ? AND expires_at > ? RETURNING user_id'
-  ).bind(token, userId, nowIso()).first();
+  ).bind(hashed, userId, now).first();
+  if (!row && UUID_RE.test(token)) {
+    row = await env.DB.prepare(
+      'DELETE FROM reregister_tokens WHERE token = ? AND user_id = ? AND expires_at > ? RETURNING user_id'
+    ).bind(token, userId, now).first();
+  }
   return !!row;
 }
