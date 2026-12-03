@@ -14,7 +14,8 @@ import {
   generateAuthenticationOptions,
   verifyAuthenticationResponse,
 } from '@simplewebauthn/server';
-import { rpConfigFor, decodeClientDataChallenge } from '../lib/webauthn.js';
+import { rpConfigFor, decodeClientDataChallenge, supportedRegistrationAlgorithms } from '../lib/webauthn.js';
+import { UUID_RE, generateSecureToken, hashToken, readJsonBody } from '../lib/crypto.js';
 import * as db from '../lib/db.js';
 import { rateLimited, atRateLimit, bumpRateLimit, maskIp, LIMITS } from '../lib/ratelimit.js';
 
@@ -143,25 +144,31 @@ async function consumeChallenge(env, challenge) {
   return db.consumeChallenge(env, challenge);
 }
 
-// Re-registration tokens are crypto.randomUUID() values (src/routes/admin.js).
-const REREGISTER_TOKEN_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+// Re-registration tokens are 256-bit base64url strings (new) or legacy UUIDs.
+const REREGISTER_TOKEN_RE = /^(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[A-Za-z0-9_-]{43,64})$/i;
 
 // Used by both the account session endpoint and #37's flags endpoint.
+// Looks up SHA-256(cookie) first; falls back to raw lookup only for legacy
+// UUID sessions created prior to hashed-token storage.
 export async function requireSession(request, env) {
   const now = Date.now();
-  for (const sessionId of getSessionIdsFromCookie(request)) {
-    const session = await db.getSession(env, sessionId);
+  for (const rawId of getSessionIdsFromCookie(request)) {
+    if (rawId.length > 128) continue;
+    let session = await db.getSession(env, await hashToken(rawId));
+    if (!session && UUID_RE.test(rawId)) {
+      session = await db.getSession(env, rawId);
+    }
     if (!session) continue;
     if (Date.parse(session.expires_at) < now) continue;
     // Idle timeout — sessions from before migration 0006 have no
     // last_seen_at yet; their creation time stands in for it.
     const lastSeen = Date.parse(session.last_seen_at || session.created_at) || 0;
     if (now - lastSeen > SESSION_IDLE_SECONDS * 1000) {
-      try { await db.deleteSession(env, sessionId); } catch (e) { /* best effort */ }
+      try { await db.deleteSession(env, session.id); } catch (e) { /* best effort */ }
       continue;
     }
     if (now - lastSeen > SESSION_TOUCH_SECONDS * 1000) {
-      try { await db.touchSession(env, sessionId); } catch (e) { /* never fail a request over this */ }
+      try { await db.touchSession(env, session.id); } catch (e) { /* never fail a request over this */ }
     }
     return session;
   }
@@ -176,8 +183,9 @@ const REREGISTER_LINK_USED = 'This re-registration link has expired or already b
 export async function handleRegisterOptions(request, env) {
   const url = new URL(request.url);
   const { rpID } = rpConfigFor(url);
-  let body;
-  try { body = await request.json(); } catch (e) { return jsonResponse({ error: 'Invalid request body.' }, 400); }
+  const parsed = await readJsonBody(request, 8_192);
+  if (!parsed.ok) return jsonResponse({ error: parsed.error }, parsed.status);
+  const body = parsed.data;
 
   let userId, label, isNewUser, viaToken = false, reregisterToken = null, sessionId = null;
   const session = await requireSession(request, env);
@@ -231,12 +239,14 @@ export async function handleRegisterOptions(request, env) {
   }
 
   const existingCredentials = isNewUser ? [] : await db.getUserCredentials(env, userId);
+  const supportedAlgorithmIDs = supportedRegistrationAlgorithms();
   const options = await generateRegistrationOptions({
     rpName: 'EntoTools',
     rpID,
     userName: label,
     userID: new TextEncoder().encode(userId),
     attestationType: 'none',
+    supportedAlgorithmIDs,
     // userVerification 'required' (R3): possession of the authenticator alone
     // is not enough — the platform must have checked biometrics/PIN.
     authenticatorSelection: { residentKey: 'required', userVerification: 'required' },
@@ -253,8 +263,9 @@ export async function handleRegisterOptions(request, env) {
 export async function handleRegisterVerify(request, env) {
   const url = new URL(request.url);
   const { rpID, origin } = rpConfigFor(url);
-  let credential;
-  try { credential = await request.json(); } catch (e) { return jsonResponse({ error: 'Invalid request body.' }, 400); }
+  const parsed = await readJsonBody(request, 32_768);
+  if (!parsed.ok) return jsonResponse({ error: parsed.error }, parsed.status);
+  const credential = parsed.data;
 
   const challenge = decodeClientDataChallenge(credential);
   if (!challenge) return jsonResponse({ error: 'Malformed passkey response.' }, 400);
@@ -289,6 +300,7 @@ export async function handleRegisterVerify(request, env) {
       expectedOrigin: origin,
       expectedRPID: rpID,
       requireUserVerification: true,
+      supportedAlgorithmIDs: supportedRegistrationAlgorithms(),
     });
   } catch (err) {
     console.error('[Worker:account] registration verify failed:', err.message);
@@ -336,9 +348,10 @@ export async function handleRegisterVerify(request, env) {
   if (!pending.isNewUser && !pending.viaToken) {
     return jsonResponse({ success: true });
   }
-  const sessionId = crypto.randomUUID();
+  const sessionId = generateSecureToken(32);
+  const sessionIdHash = await hashToken(sessionId);
   const expiresAt = new Date(Date.now() + SESSION_TTL_SECONDS * 1000).toISOString();
-  await db.createSession(env, { id: sessionId, userId: pending.userId, expiresAt, credentialId: regCred.id });
+  await db.createSession(env, { id: sessionIdHash, userId: pending.userId, expiresAt, credentialId: regCred.id });
 
   const cookies = sessionCookies(sessionId, SESSION_TTL_SECONDS, url);
   if (pending.isNewUser) cookies.push(signupCookie(signupCookieCount(request) + 1, url));
@@ -359,8 +372,9 @@ export async function handleLoginOptions(request, env) {
 export async function handleLoginVerify(request, env) {
   const url = new URL(request.url);
   const { rpID, origin } = rpConfigFor(url);
-  let credential;
-  try { credential = await request.json(); } catch (e) { return jsonResponse({ error: 'Invalid request body.' }, 400); }
+  const parsed = await readJsonBody(request, 32_768);
+  if (!parsed.ok) return jsonResponse({ error: parsed.error }, parsed.status);
+  const credential = parsed.data;
 
   const challenge = decodeClientDataChallenge(credential);
   if (!challenge) return jsonResponse({ error: 'Malformed passkey response.' }, 400);
@@ -398,9 +412,10 @@ export async function handleLoginVerify(request, env) {
   // so reaching here means it's safe to persist the new value.
   await db.updateCredentialCounter(env, stored.credential_id, verification.authenticationInfo.newCounter);
 
-  const sessionId = crypto.randomUUID();
+  const sessionId = generateSecureToken(32);
+  const sessionIdHash = await hashToken(sessionId);
   const expiresAt = new Date(Date.now() + SESSION_TTL_SECONDS * 1000).toISOString();
-  await db.createSession(env, { id: sessionId, userId: stored.user_id, expiresAt, credentialId: stored.credential_id });
+  await db.createSession(env, { id: sessionIdHash, userId: stored.user_id, expiresAt, credentialId: stored.credential_id });
   // Best-effort housekeeping; never let it fail a login.
   try { await db.purgeExpiredSessions(env); } catch (e) { console.warn('[Worker:account] session purge failed:', e.message); }
 
@@ -427,7 +442,11 @@ export async function handleLogout(request, env) {
   const url = new URL(request.url);
   // Every id the browser sent, not just the first — a stale ghost cookie
   // must not shield the real session from being revoked.
-  for (const sessionId of getSessionIdsFromCookie(request)) await db.deleteSession(env, sessionId);
+  for (const rawId of getSessionIdsFromCookie(request)) {
+    if (rawId.length > 128) continue;
+    await db.deleteSession(env, await hashToken(rawId));
+    if (UUID_RE.test(rawId)) await db.deleteSession(env, rawId);
+  }
   return jsonResponse({ success: true }, 200, { 'Set-Cookie': clearSessionCookies(url) });
 }
 
@@ -447,7 +466,8 @@ export async function handleDeleteCredential(request, env, credentialId) {
   if (count <= 1) {
     return jsonResponse({ error: 'This is your only passkey — add another before removing it, or you’ll be locked out.' }, 400);
   }
-  await db.deleteOwnCredential(env, session.user_id, credentialId);
+  const deleted = await db.deleteOwnCredential(env, session.user_id, credentialId);
+  if (!deleted) return jsonResponse({ error: 'Passkey not found.' }, 404);
   // R2: a removed passkey takes the sessions it opened with it (a lost or
   // stolen device stays logged out), except the session doing the removing.
   await db.deleteSessionsForCredential(env, session.user_id, credentialId, session.id);
@@ -478,8 +498,9 @@ export async function handleReauthVerify(request, env) {
   if (!session) return jsonResponse({ error: 'Not logged in.' }, 401);
   const url = new URL(request.url);
   const { rpID, origin } = rpConfigFor(url);
-  let credential;
-  try { credential = await request.json(); } catch (e) { return jsonResponse({ error: 'Invalid request body.' }, 400); }
+  const parsed = await readJsonBody(request, 32_768);
+  if (!parsed.ok) return jsonResponse({ error: parsed.error }, parsed.status);
+  const credential = parsed.data;
   const challenge = decodeClientDataChallenge(credential);
   if (!challenge) return jsonResponse({ error: 'Malformed passkey response.' }, 400);
   const pendingRaw = await consumeChallenge(env, challenge);
@@ -570,8 +591,9 @@ export async function handleRenameCredential(request, env, credentialId) {
   const session = await requireSession(request, env);
   if (!session) return jsonResponse({ error: 'Not logged in.' }, 401);
   if (!(await consumeReauth(env, session))) return reauthRequired(); // any passkey edit needs the passkey
-  let body;
-  try { body = await request.json(); } catch (e) { return jsonResponse({ error: 'Invalid request body.' }, 400); }
+  const parsed = await readJsonBody(request, 4_096);
+  if (!parsed.ok) return jsonResponse({ error: parsed.error }, parsed.status);
+  const body = parsed.data;
   const label = typeof body.device_label === 'string'
     ? body.device_label.replace(/[\u0000-\u001f\u007f]/g, '').trim() // strip control chars
     : '';

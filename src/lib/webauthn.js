@@ -15,6 +15,8 @@
  * for testing), so it gets its own RP ID rather than trying to force
  * "entotools.org" to work over plain HTTP.
  */
+import { COSEALG } from '@simplewebauthn/server/helpers';
+
 export function rpConfigFor(url) {
   const host = url.hostname;
   if (host === 'localhost' || host === '127.0.0.1') {
@@ -24,6 +26,21 @@ export function rpConfigFor(url) {
     rpID: 'entotools.org',
     origin: ['https://entotools.org', 'https://www.entotools.org'],
   };
+}
+
+// Allowed public-key algorithms for NEW passkey registrations.
+// Excludes RSA (COSEALG.RS256) so new credentials use Ed25519 / ECDSA P-256 /
+// P-384, and opts into higher-margin ML-DSA (65/87) if the Workers runtime
+// exposes SubtleCrypto support for them. Existing credentials still verify on
+// login regardless of key type so existing users are never locked out.
+export function supportedRegistrationAlgorithms() {
+  const algs = [COSEALG.EdDSA, COSEALG.ES256, COSEALG.ES384];
+  const supports = globalThis.SubtleCrypto && typeof globalThis.SubtleCrypto.supports === 'function'
+    ? (name) => { try { return globalThis.SubtleCrypto.supports('verify', name); } catch (e) { return false; } }
+    : () => false;
+  if (supports('ML-DSA-65')) algs.unshift(COSEALG.ML_DSA_65);
+  if (supports('ML-DSA-87')) algs.unshift(COSEALG.ML_DSA_87);
+  return algs;
 }
 
 // Decode the challenge embedded in a WebAuthn response's clientDataJSON,

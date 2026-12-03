@@ -8,6 +8,7 @@
  * by knowing the exact path, and even then only past Access.
  */
 import { verifyAccessRequest } from '../lib/access.js';
+import { generateSecureToken, hashToken, readJsonBody } from '../lib/crypto.js';
 import * as db from '../lib/db.js';
 import { REREGISTER_TOKEN_TTL_SECONDS } from './account.js';
 import { cspForAdmin, TAILWIND_HASH, BUILD_GENERATED_AT } from '../lib/csp.js';
@@ -42,7 +43,7 @@ const API_ENDPOINTS = [
   { method: 'GET',    path: '/api/account/flags',              auth: 'none / session', protection: 'fail-closed (empty on error)', purpose: 'Flags in effect (ga + own targeted)' },
   { method: 'GET',    path: '/api/account/export',             auth: 'session',        protection: 'no-store, attachment', purpose: 'Data export (JSON)' },
   { method: 'DELETE', path: '/api/account',                    auth: 'session',        protection: 'Origin, step-up required', purpose: 'Delete own account' },
-  { method: '*',      path: '/frost/admin/**',                 auth: 'Cloudflare Access + JWT', protection: 'Access JWT (RS256, aud/iss/exp), CSRF guard on writes, 404 on failure, audit log', purpose: 'This portal' },
+  { method: '*',      path: '/frost/admin/**',                 auth: 'Cloudflare Access + JWT', protection: 'Access JWT (alg-agile, aud/iss/exp), optional ADMIN_EMAILS allowlist, CSRF + X-Admin-Request guard, 404 on failure, audit log', purpose: 'This portal' },
 ];
 
 async function probeKv(env) {
@@ -84,6 +85,8 @@ const SECURITY_HEADERS = {
   'Strict-Transport-Security': 'max-age=63072000; includeSubDomains',
   'Permissions-Policy': 'geolocation=(), camera=(), microphone=(), payment=(), usb=(), interest-cohort=()',
   'Referrer-Policy': 'strict-origin-when-cross-origin',
+  'Cross-Origin-Opener-Policy': 'same-origin',
+  'Cross-Origin-Resource-Policy': 'same-origin',
 };
 
 function jsonResponse(data, status = 200) {
@@ -98,7 +101,7 @@ function notFound() { return new Response('Not found', { status: 404, headers: S
 // (and Origin on non-GET), so a request from a browser that isn't
 // same-origin is rejected; a request with neither header (curl, a script
 // using an Access service token) isn't a CSRF vector and passes through.
-const ADMIN_ORIGINS = new Set(['https://entotools.org', 'https://www.entotools.org']);
+const ADMIN_ORIGINS = new Set(['https://entotools.org']);
 // The wrangler dev origin is accepted only when the Worker itself is being
 // served from localhost (assessment 2026-11, #9) — never in production.
 function crossSiteWrite(request) {
@@ -110,13 +113,34 @@ function crossSiteWrite(request) {
   const isLocal = host === 'localhost' || host === '127.0.0.1';
   const devOk = isLocal && origin === 'http://localhost:8788';
   if (origin && !ADMIN_ORIGINS.has(origin) && !devOk) return true;
+  // Browsers send Sec-Fetch-Mode on fetch/XHR; require our explicit header
+  // on browser-initiated writes so a form/cross-origin gadget can never forge
+  // a state change. Non-browser scripts (curl + service token) omit it.
+  if (request.headers.get('Sec-Fetch-Mode') && request.headers.get('X-Admin-Request') !== '1') return true;
   return false;
+}
+
+// Optional defense-in-depth email allowlist (`ADMIN_EMAILS`, comma-separated).
+// When configured, only listed addresses can reach /frost/admin even if the
+// Cloudflare Access policy in the dashboard is accidentally widened.
+function parseAdminAllowlist(env) {
+  if (!env || typeof env.ADMIN_EMAILS !== 'string') return new Set();
+  return new Set(
+    env.ADMIN_EMAILS.split(',')
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean),
+  );
 }
 
 export async function handleAdminRoute(request, env, path) {
   const identity = await verifyAccessRequest(request, env);
-  if (!identity || !identity.email) return notFound();
-  const adminEmail = identity.email;
+  if (!identity || typeof identity.email !== 'string' || !identity.email) return notFound();
+  const adminEmail = identity.email.trim().toLowerCase();
+  const allowlist = parseAdminAllowlist(env);
+  if (allowlist.size > 0 && !allowlist.has(adminEmail)) {
+    console.warn('[Worker:admin] rejected non-allowlisted admin email');
+    return notFound();
+  }
   if (crossSiteWrite(request)) {
     console.warn('[Worker:admin] rejected cross-site write for', adminEmail);
     return notFound();
@@ -203,9 +227,10 @@ export async function handleAdminRoute(request, env, path) {
     const userId = m[1];
     const user = await db.getUser(env, userId);
     if (!user) return jsonResponse({ error: 'Not found' }, 404);
-    // D1, not KV (assessment 2026-11, #3): consumed atomically at verify.
-    const token = crypto.randomUUID();
-    await db.createReregisterToken(env, token, userId, REREGISTER_TOKEN_TTL_SECONDS);
+    // D1, not KV (assessment 2026-11, #3): 256-bit token stored hashed in D1
+    // and consumed atomically at verify.
+    const token = generateSecureToken(32);
+    await db.createReregisterToken(env, await hashToken(token), userId, REREGISTER_TOKEN_TTL_SECONDS);
     await db.writeAuditLog(env, { adminIdentity: adminEmail, action: 'issue_reregister_token', targetUserId: userId });
     return jsonResponse({ token, expiresInSeconds: REREGISTER_TOKEN_TTL_SECONDS });
   }
@@ -240,6 +265,7 @@ export async function handleAdminRoute(request, env, path) {
       config: {
         accessConfigured: !!(env.CF_ACCESS_TEAM_DOMAIN && env.CF_ACCESS_AUD),
         accessTeamDomain: env.CF_ACCESS_TEAM_DOMAIN || null,
+        adminEmailsConfigured: allowlist.size > 0,
         githubTokenConfigured: !!env.GITHUB_TOKEN,
         ipHashKeyConfigured: !!env.IP_HASH_KEY,
         d1Bound: !!env.DB,
@@ -262,11 +288,12 @@ export async function handleAdminRoute(request, env, path) {
     return jsonResponse({ flags: await db.listFlags(env) });
   }
   if (path === '/frost/admin/flags' && method === 'POST') {
-    let body;
-    try { body = await request.json(); } catch (e) { return jsonResponse({ error: 'Invalid request body.' }, 400); }
-    const key = (body.key || '').trim();
+    const parsed = await readJsonBody(request, 16_384);
+    if (!parsed.ok) return jsonResponse({ error: parsed.error }, parsed.status);
+    const body = parsed.data;
+    const key = (typeof body.key === 'string' ? body.key : '').trim();
     if (!key) return jsonResponse({ error: 'A flag key is required.' }, 400);
-    await db.defineFlag(env, { key, description: body.description });
+    await db.defineFlag(env, { key, description: typeof body.description === 'string' ? body.description : null });
     await db.writeAuditLog(env, { adminIdentity: adminEmail, action: 'define_flag', detail: key });
     return jsonResponse({ success: true });
   }
@@ -276,8 +303,9 @@ export async function handleAdminRoute(request, env, path) {
   m = path.match(/^\/frost\/admin\/flags\/([^/]+)\/status$/);
   if (m && method === 'PUT') {
     const key = m[1];
-    let body;
-    try { body = await request.json(); } catch (e) { return jsonResponse({ error: 'Invalid request body.' }, 400); }
+    const parsed = await readJsonBody(request, 4_096);
+    if (!parsed.ok) return jsonResponse({ error: parsed.error }, parsed.status);
+    const body = parsed.data;
     if (!db.FLAG_STATUSES.includes(body.status)) {
       return jsonResponse({ error: 'Status must be one of: ' + db.FLAG_STATUSES.join(', ') + '.' }, 400);
     }
